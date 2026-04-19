@@ -2,32 +2,78 @@
 :toc: preamble
 :icons: font
 
-Ephemeral, container-based smoke testing for Cloudera CDP clusters.
+Ephemeral, container-based smoke testing *and* TPC-DS benchmarking for
+Cloudera CDP clusters.
 
-Two composable OCI containers:
+Three composable OCI containers — each a standalone unit of work that
+communicates with its peers *only* through a JSON _handoff_ document. Any
+unit can be replaced independently as long as the handoff shape is
+preserved.
 
 * **link:launcher/README.adoc[`launcher/`]** — stands up a short-lived EC2
-  runner inside a caller-supplied VPC and emits a JSON _handoff_ describing
-  everything it created. Never touches Cloudera Manager.
-* **link:smoke-tests/README.adoc[`smoke-tests/`]** — consumes that handoff,
-  ships the probe to the runner via SSM, collects results, writes
-  Nagios/Prometheus/JSON/HTML reports, and tears the runner down.
-
-The handoff JSON is the only contract between the two; either container can
-be replaced independently as long as the handoff shape is preserved.
+  runner inside a caller-supplied VPC and emits a JSON handoff describing
+  every resource it created. Never touches Cloudera Manager.
+* **link:smoke-tests/README.adoc[`smoke-tests/`]** — consumes the handoff,
+  ships the probe to the runner via SSM, writes Nagios/Prometheus/JSON/HTML
+  reports. Tears the runner down at the end — unless `--no-teardown` is
+  passed (see below).
+* **link:tpcds/README.adoc[`tpcds/`]** — consumes the handoff, ships a
+  TPC-DS benchmark probe to the runner via SSM (generates data, runs a
+  configurable query subset), writes Nagios/CSV/JSON/HTML reports, and
+  tears the runner down.
 
 == Pipeline
 
 ----
-launcher ──▶ handoff.json ──▶ smoke-tests ──▶ Nagios line on stdout
-                                           └─▶ reports in ./output/
-                                           └─▶ teardown of AWS resources
+                            ┌───────────────┐
+                            │   launcher/   │   provisions EC2 runner
+                            └───────┬───────┘
+                                    │ handoff.json (stdout)
+                                    ▼
+                            ┌───────────────┐
+                            │ smoke-tests/  │   runs smoke probe
+                            │ --no-teardown │   keeps runner alive
+                            └───────┬───────┘
+                                    │ handoff.json (stdout)  +  exit code
+                                    ▼
+                            ┌───────────────┐
+                            │    tpcds/     │   runs TPC-DS benchmark
+                            │               │   tears runner down
+                            └───────┬───────┘
+                                    │ Nagios line (stdout)
+                                    ▼
+                            ./output/  reports  (json, csv, html, nagios)
 ----
+
+The handoff JSON is the *only* contract between units — its shape is
+preserved exactly across all three. The launcher builds the resources and
+names them in the handoff; the two downstream units each validate
+`handoff_version` + `kind` and refuse anything they weren't built for.
 
 == Quick start
 
-Both containers build and run through their own `run.sh`. Typical end-to-end
-invocation from the repo root:
+Single end-to-end invocation via the orchestrator:
+
+[source,bash]
+----
+./run_pipeline.sh -l ./launcher/.launcher.env \
+                  -s ./smoke-tests/.smoke.env \
+                  -t ./tpcds/.tpcds.env
+----
+
+Or drive each unit by hand (each unit's `run.sh` has a 5-tier config
+precedence — see its README):
+
+[source,bash]
+----
+./launcher/run.sh -c ./launcher/.launcher.env > /tmp/handoff.json
+./smoke-tests/run.sh -c ./smoke-tests/.smoke.env --handoff /tmp/handoff.json --no-teardown
+SMOKE_EXIT=$?
+./tpcds/run.sh -c ./tpcds/.tpcds.env --handoff /tmp/handoff.json --smoke-exit-code $SMOKE_EXIT
+----
+
+Equivalent two-unit invocation (no TPC-DS) — the smoke-tests unit tears the
+runner down itself because `--no-teardown` is NOT set:
 
 [source,bash]
 ----
@@ -35,14 +81,119 @@ invocation from the repo root:
 ./smoke-tests/run.sh -c ./smoke-tests/.smoke.env --handoff /tmp/handoff.json
 ----
 
-See the per-container READMEs for build flags, config precedence, secret
-handling, and output details.
+== The `--no-teardown` flag (smoke-tests)
+
+By default, `smoke-tests` tears the runner down as its final step. When a
+downstream unit (e.g. `tpcds`) needs to reuse the same runner, pass
+`--no-teardown`:
+
+[cols="1,3"]
+|===
+| Behavior        | Effect
+
+| Teardown        | Skipped — the EC2 runner, IAM role/profile, and
+                    ephemeral SG are left in place.
+| stdout          | Re-emits the handoff JSON unchanged so it can be piped
+                    to the next unit.
+| Nagios line     | Redirected to stderr (and still written to
+                    `./output/smoke-<env>-<ts>.nagios`).
+| Exit code       | Unchanged — still Nagios convention (0/1/2/3).
+| Idempotent      | Yes — flag defaults to off; passing it twice is a no-op.
+|===
+
+[source,bash]
+----
+# Pipe form — smoke-tests passes the handoff straight to tpcds.
+./smoke-tests/run.sh --handoff /tmp/handoff.json --no-teardown \
+  | ./tpcds/run.sh --smoke-exit-code 0
+
+# File form — both units read /tmp/handoff.json.
+./smoke-tests/run.sh --handoff /tmp/handoff.json --no-teardown > /dev/null
+./tpcds/run.sh --handoff /tmp/handoff.json --smoke-exit-code $?
+----
+
+== The `tpcds/` unit
+
+=== Configuration
+
+All via env vars (or the `.tpcds.env` file with KEY=VALUE lines). None are
+secret.
+
+[cols="1,1,3"]
+|===
+| Variable | Default | Meaning
+
+| `TPCDS_SCALE_FACTOR`  | `1`                | GB of data to generate with `dsdgen`
+| `TPCDS_QUERIES`       | `1,3,7,19,26,34,42,52,55,68` | comma-separated query ids or `all`
+| `TPCDS_QUERY_TIMEOUT` | `300`              | seconds per query before marking TIMEOUT
+| `TPCDS_CLUSTER_HOST`  | _(required)_       | Hive/Impala endpoint hostname
+| `TPCDS_CLUSTER_PORT`  | `10000`            | endpoint port (HiveServer2 default)
+| `TPCDS_DB`            | `default`          | database/schema to run queries in
+|===
+
+=== Outputs (`./tpcds/output/`)
+
+[cols="1,3"]
+|===
+| File | Purpose
+
+| `tpcds_results.json` | Raw per-query results + run metadata (scale, region, endpoint, ...)
+| `tpcds_results.csv`  | `query_id, status, runtime_ms, rows_returned` (RFC 4180)
+| `tpcds_report.html`  | Standalone HTML report with pass/fail colouring + per-query timings
+| `tpcds_nagios.txt`   | Single Nagios-style summary line (same as stdout)
+|===
+
+=== Exit codes
+
+[cols=">1,3"]
+|===
+| Code | Meaning
+
+| 0 | OK — every selected query passed and finished fast
+| 1 | WARNING — all queries passed but at least one was slow (≥75% of the per-query timeout)
+| 2 | CRITICAL — at least one query FAILed or TIMED OUT, or the pipeline gate blocked the run (smoke-tests exit ≠ 0)
+| 3 | UNKNOWN — driver couldn't complete (handoff missing/invalid, credentials unavailable)
+|===
+
+== `run_pipeline.sh`
+
+End-to-end orchestrator that wires the three units together:
+
+[source,bash]
+----
+./run_pipeline.sh [-l LAUNCHER_ENV] [-s SMOKE_ENV] [-t TPCDS_ENV] \
+                  [--handoff-file PATH] [--keep-handoff]
+----
+
+Flags:
+
+[cols="1,3"]
+|===
+| Flag | Meaning
+
+| `-l, --launcher-env FILE` | env file for the launcher (default: `./launcher/.launcher.env`)
+| `-s, --smoke-env FILE`    | env file for smoke-tests (default: `./smoke-tests/.smoke.env`)
+| `-t, --tpcds-env FILE`    | env file for tpcds (default: `./tpcds/.tpcds.env`)
+| `--handoff-file PATH`     | where to stage the handoff JSON (default: `mktemp`)
+| `--keep-handoff`          | leave the staged handoff file on disk for inspection
+|===
+
+Behavior:
+
+* Each unit's stderr streams to the terminal unfiltered.
+* Only JSON flows on stdout between units (handoff on stdout of the launcher
+  and of smoke-tests when piped; TPC-DS's stdout is the Nagios one-liner).
+* Exit code propagates the TPC-DS unit's Nagios code (0/1/2/3).
+* Ends with a summary banner on stderr: per-unit status + the handoff path.
 
 == Layout
 
 ----
-launcher/       # ephemeral EC2 runner provisioner
-smoke-tests/    # probe driver, report writer, teardown
+launcher/         # ephemeral EC2 runner provisioner
+smoke-tests/      # smoke probe driver, report writer, optional teardown
+tpcds/            # TPC-DS benchmark driver, report writer, teardown
+tpcds/tests/      # pytest unit tests for the TPC-DS driver
+run_pipeline.sh   # end-to-end 3-unit orchestrator
 ----
 
 == Prerequisites
@@ -53,8 +204,15 @@ smoke-tests/    # probe driver, report writer, teardown
 * IAM permissions: EC2 launch/terminate, IAM role/instance-profile
   create/delete, SSM `SendCommand` + `GetCommandInvocation`
 
-== Exit codes
+== Testing
 
-The `smoke-tests` container exits with standard Nagios codes (0/1/2/3). The
-`launcher` exits 0 on successful handoff emission, non-zero on any failure
-(resources are rolled back automatically).
+[source,bash]
+----
+pytest tpcds/tests/ -v
+----
+
+The tests mock `boto3` and the SSM client end-to-end — they do not reach
+AWS. Thirty-three unit tests cover handoff validation, Nagios classification,
+CSV/HTML rendering, the probe happy path, the probe-missing-markers failure
+mode, the smoke-exit-code gate, and full teardown (including idempotence
+and the ENI-detach retry loop).

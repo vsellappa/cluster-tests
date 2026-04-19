@@ -55,6 +55,11 @@ Config / runtime:
   --image NAME[:TAG]       container image (default: cloudera-smoke-tests:latest)
   --runtime {podman|docker}  force runtime (default: autodetect)
   --build                  build the image before running
+  --no-teardown            skip AWS teardown of the runner and re-emit the
+                           handoff JSON on stdout so a downstream unit (e.g.
+                           tpcds) can reuse the runner. In this mode the
+                           Nagios one-liner is redirected to stderr.
+                           Idempotent — defaults to off.
   -q, --quiet              no prompts; fail if any required value is unset
   -h, --help               this help
 
@@ -81,6 +86,7 @@ CM_PASS_FILE=""
 CM_PASS_STDIN=0
 OUTPUT_DIR=""
 HANDOFF_FILE="-"
+NO_TEARDOWN=0
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -101,6 +107,7 @@ while [[ $# -gt 0 ]]; do
     --image)          IMAGE_NAME="$2"; shift 2 ;;
     --runtime)        FORCED_RUNTIME="$2"; shift 2 ;;
     --build)          BUILD=1; shift ;;
+    --no-teardown)    NO_TEARDOWN=1; shift ;;
     -q|--quiet)       QUIET=1; shift ;;
     -h|--help)        usage; exit 0 ;;
     --cm-pass=*|--cm-password=*)
@@ -308,10 +315,19 @@ log ">> Runtime: ${RUNTIME}"
 log ">> Image:   ${IMAGE_NAME}"
 log ">> Output:  ${OUTPUT_DIR}"
 log ">> Cluster: ${CLUSTER_NAME}   CM: ${CM_HOST}:${CM_PORT}"
+if [[ "${NO_TEARDOWN}" -eq 1 ]]; then
+  log ">> --no-teardown set: runner will NOT be torn down; handoff will be re-emitted on stdout"
+fi
+
+CONTAINER_ARGS=()
+if [[ "${NO_TEARDOWN}" -eq 1 ]]; then
+  CONTAINER_ARGS+=( --no-teardown )
+fi
+CONTAINER_ARGS+=( "${EXTRA_ARGS[@]}" )
 
 # Feed the handoff into the container's stdin so smoke.py reads it.
 set +e
-"${RUNTIME}" run "${RUN_FLAGS[@]}" "${IMAGE_NAME}" "${EXTRA_ARGS[@]}" < "${HANDOFF_ABS}"
+"${RUNTIME}" run "${RUN_FLAGS[@]}" "${IMAGE_NAME}" "${CONTAINER_ARGS[@]}" < "${HANDOFF_ABS}"
 RC=$?
 set -e
 

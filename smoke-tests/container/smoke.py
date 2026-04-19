@@ -88,8 +88,9 @@ def parse_args() -> argparse.Namespace:
     """Parse command-line flags.
 
     Returns:
-        Namespace with ``handoff`` — a path to the handoff JSON, or ``-``
-        meaning stdin.
+        Namespace with ``handoff`` (path to the handoff JSON, or ``-`` for
+        stdin) and ``no_teardown`` (skip teardown and re-emit the handoff
+        unchanged on stdout, so downstream units can consume the same runner).
     """
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument(
@@ -98,6 +99,17 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Path to the launcher handoff JSON, or '-' to read from stdin "
             "(default: stdin)."
+        ),
+    )
+    p.add_argument(
+        "--no-teardown",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip teardown of the runner's AWS resources and re-emit the "
+            "handoff JSON on stdout so it can be piped into a downstream "
+            "unit (e.g. tpcds). The Nagios one-liner is redirected to "
+            "stderr in this mode. Idempotent — defaults to off."
         ),
     )
     return p.parse_args()
@@ -355,25 +367,49 @@ class SmokeDriver:
 def main() -> int:
     args = parse_args()
     handoff = read_handoff(args.handoff)
+    no_teardown = bool(args.no_teardown)
     driver = SmokeDriver(handoff)
+
+    def _maybe_teardown() -> None:
+        if no_teardown:
+            log("skipping teardown (--no-teardown); runner left running")
+        else:
+            driver.teardown()
+
+    def _emit_nagios(line: str) -> None:
+        # In --no-teardown mode, stdout is reserved for the handoff JSON so
+        # the next unit in a pipeline can consume it; the Nagios line goes
+        # to stderr (it's also written to the .nagios report file on disk).
+        if no_teardown:
+            print(line, file=sys.stderr)
+        else:
+            print(line)
+
+    def _emit_handoff() -> None:
+        if no_teardown:
+            json.dump(handoff, sys.stdout)
+            sys.stdout.write("\n")
+            sys.stdout.flush()
 
     try:
         result = driver.run_probe()
     except SystemExit:
-        driver.teardown()
+        _maybe_teardown()
         raise
     except Exception as exc:  # noqa: BLE001 — last-chance teardown
         log(f"ERROR: {exc}")
-        driver.teardown()
-        print(f"UNKNOWN - driver exception: {exc}")
+        _maybe_teardown()
+        _emit_nagios(f"UNKNOWN - driver exception: {exc}")
+        _emit_handoff()
         return NAGIOS_UNKNOWN
 
     try:
         code, line = driver.write_reports(result)
     finally:
-        driver.teardown()
+        _maybe_teardown()
 
-    print(line)
+    _emit_nagios(line)
+    _emit_handoff()
     return code
 
 
