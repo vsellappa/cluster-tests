@@ -31,16 +31,6 @@ invocation from the repo root:
 
 [source,bash]
 ----
-# One-shot: launch the runner, pipe the handoff straight into smoke-tests.
-./launcher/run.sh -c ./launcher/.launcher.env \
-  | ./smoke-tests/run.sh -c ./smoke-tests/.smoke.env \
-      --cluster BaseCluster1 --cm-host 172.31.31.73 -q
-----
-
-Or decouple via a file:
-
-[source,bash]
-----
 ./launcher/run.sh -c ./launcher/.launcher.env > /tmp/handoff.json
 ./smoke-tests/run.sh -c ./smoke-tests/.smoke.env --handoff /tmp/handoff.json
 ----
