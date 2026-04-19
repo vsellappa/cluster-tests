@@ -1,0 +1,70 @@
+= cluster-tests
+:toc: preamble
+:icons: font
+
+Ephemeral, container-based smoke testing for Cloudera CDP clusters.
+
+Two composable OCI containers:
+
+* **link:launcher/README.adoc[`launcher/`]** — stands up a short-lived EC2
+  runner inside a caller-supplied VPC and emits a JSON _handoff_ describing
+  everything it created. Never touches Cloudera Manager.
+* **link:smoke-tests/README.adoc[`smoke-tests/`]** — consumes that handoff,
+  ships the probe to the runner via SSM, collects results, writes
+  Nagios/Prometheus/JSON/HTML reports, and tears the runner down.
+
+The handoff JSON is the only contract between the two; either container can
+be replaced independently as long as the handoff shape is preserved.
+
+== Pipeline
+
+----
+launcher ──▶ handoff.json ──▶ smoke-tests ──▶ Nagios line on stdout
+                                           └─▶ reports in ./output/
+                                           └─▶ teardown of AWS resources
+----
+
+== Quick start
+
+Both containers build and run through their own `run.sh`. Typical end-to-end
+invocation from the repo root:
+
+[source,bash]
+----
+# One-shot: launch the runner, pipe the handoff straight into smoke-tests.
+./launcher/run.sh -c ./launcher/.launcher.env \
+  | ./smoke-tests/run.sh -c ./smoke-tests/.smoke.env \
+      --cluster BaseCluster1 --cm-host 172.31.31.73 -q
+----
+
+Or decouple via a file:
+
+[source,bash]
+----
+./launcher/run.sh -c ./launcher/.launcher.env > /tmp/handoff.json
+./smoke-tests/run.sh -c ./smoke-tests/.smoke.env --handoff /tmp/handoff.json
+----
+
+See the per-container READMEs for build flags, config precedence, secret
+handling, and output details.
+
+== Layout
+
+----
+launcher/       # ephemeral EC2 runner provisioner
+smoke-tests/    # probe driver, report writer, teardown
+----
+
+== Prerequisites
+
+* `podman` or `docker` on the host (autodetected by each `run.sh`)
+* A valid AWS SSO session (`aws sso login --profile …`) — `run.sh` mounts
+  `~/.aws` read-only into each container
+* IAM permissions: EC2 launch/terminate, IAM role/instance-profile
+  create/delete, SSM `SendCommand` + `GetCommandInvocation`
+
+== Exit codes
+
+The `smoke-tests` container exits with standard Nagios codes (0/1/2/3). The
+`launcher` exits 0 on successful handoff emission, non-zero on any failure
+(resources are rolled back automatically).
