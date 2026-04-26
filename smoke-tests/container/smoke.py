@@ -21,8 +21,10 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import gzip
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -44,16 +46,26 @@ NAGIOS_UNKNOWN = 3
 
 HANDOFF_VERSION_SUPPORTED = 1
 SSM_MANAGED_POLICY = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
-PROBE_START = "---PROBE-JSON-START---"
-PROBE_END = "---PROBE-JSON-END---"
+PROBE_GZ_START = "---PROBE-JSON-GZ-START---"
+PROBE_GZ_END = "---PROBE-JSON-GZ-END---"
 PROBE_TIMEOUT_S = 1800
 USERDATA_WAIT_LOOPS = 40
+
+# Read-only mount path for the optional cluster SSH key (set by run.sh).
+SSH_KEY_MOUNT = Path("/run/ssh_key")
 
 
 def log(msg: str) -> None:
     """Write a timestamped log line to stderr."""
     ts = dt.datetime.utcnow().strftime("%H:%M:%S")
     print(f"[{ts}] {msg}", file=sys.stderr, flush=True)
+
+
+def load_ssh_key() -> Optional[bytes]:
+    """Return the cluster SSH private key bytes, or None if not mounted."""
+    if not SSH_KEY_MOUNT.is_file() or not os.access(SSH_KEY_MOUNT, os.R_OK):
+        return None
+    return SSH_KEY_MOUNT.read_bytes()
 
 
 def require_env(name: str) -> str:
@@ -194,7 +206,15 @@ class SmokeDriver:
             "CM_PASS": self.cm_pass,
             "CLUSTER_NAME": self.cluster_name,
             "SERVICES_TO_TEST": self.services_to_test,
+            "SSH_USER": os.environ.get("SSH_USER", "ec2-user"),
         }
+        ssh_key = load_ssh_key()
+        if ssh_key:
+            probe_env["SSH_KEY"] = base64.b64encode(ssh_key).decode()
+            log(f"ssh: forwarded cluster SSH key ({len(ssh_key)} bytes) "
+                f"as {probe_env['SSH_USER']}")
+        else:
+            log("ssh: no /run/ssh_key mounted; df -hT section will be SKIP")
         env_b64 = base64.b64encode(
             json.dumps(probe_env).encode()
         ).decode()
@@ -250,14 +270,26 @@ class SmokeDriver:
             if err:
                 log(f"stderr tail: {err[-500:]}")
 
-        start = out.find(PROBE_START)
-        end = out.find(PROBE_END)
+        start = out.find(PROBE_GZ_START)
+        end = out.find(PROBE_GZ_END)
         if start < 0 or end < 0:
             raise SystemExit(
-                "CRITICAL - probe did not emit result JSON. stdout tail:\n"
+                "CRITICAL - probe did not emit result JSON "
+                f"(markers not found; SSM truncates stdout at ~24,000 chars, "
+                f"got {len(out)}). stdout tail:\n{out[-1000:]}"
+            )
+        # Strip whitespace/newlines that the 76-col wrap (or SSM transport)
+        # introduced inside the payload before base64-decoding.
+        b64 = re.sub(r"\s+", "", out[start + len(PROBE_GZ_START) : end])
+        try:
+            payload = gzip.decompress(base64.b64decode(b64))
+            result = json.loads(payload)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise SystemExit(
+                "CRITICAL - probe emitted markers but payload could not be "
+                f"decoded ({exc}). b64 length={len(b64)}; stdout tail:\n"
                 f"{out[-1000:]}"
             )
-        result = json.loads(out[start + len(PROBE_START) : end].strip())
         result["ssm_command_id"] = cid
         result["ssm_status"] = inv.get("Status")
         return result

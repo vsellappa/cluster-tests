@@ -4,10 +4,16 @@ Runs on the ephemeral EC2 inside the cluster VPC. Reads config JSON from stdin.
 Emits a JSON result block between ---PROBE-JSON-START--- / ---PROBE-JSON-END--- markers.
 """
 from __future__ import annotations
+import base64
+import concurrent.futures
+import gzip
 import json
 import os
 import socket
+import stat
+import subprocess
 import sys
+import tempfile
 import time
 import warnings
 from urllib.parse import quote
@@ -24,6 +30,8 @@ CM_HOST  = cfg["CM_HOST"];  CM_PORT  = int(cfg.get("CM_PORT", 7183))
 CM_USER  = cfg["CM_USER"];  CM_PASS  = cfg["CM_PASS"]
 CLUSTER  = cfg["CLUSTER_NAME"]
 SVC_FILTER = cfg.get("SERVICES_TO_TEST", "all")
+SSH_KEY_B64 = cfg.get("SSH_KEY", "")     # base64-encoded private key (or empty)
+SSH_USER    = cfg.get("SSH_USER", "ec2-user")
 
 BASE = f"https://{CM_HOST}:{CM_PORT}"
 AUTH = (CM_USER, CM_PASS)
@@ -179,111 +187,6 @@ for h, m in sorted(host_rows.items()):
     worst = max([x for x in (cpu, mem_pct) if x is not None], default=0)
     verdict = "PASS" if worst < 85 else ("WARN" if worst < 95 else "FAIL")
     hosts_out.append({"host":h, "cpu_pct":cpu, "mem_pct":mem_pct, "verdict":verdict})
-
-# ---------------------------------------------------------------------------
-# Disk utilization — query each metric individually (same pattern as CPU/RAM)
-# Tries several known metric name sets. Emits per-mount rows plus per-host
-# totals with mount="(total all mounts)".
-# ---------------------------------------------------------------------------
-disk_rows = []
-GB = 1024**3
-
-def _disk_ts(metric, category="FILESYSTEM"):
-    """Return {entityName: value} for the last datapoint of `metric`."""
-    out = {}
-    try:
-        r = get(f"/api/v51/timeseries?query={quote(f'select {metric} where category={category}')}")
-        for item in r.get("items", []):
-            for ts in item.get("timeSeries", []):
-                meta  = ts["metadata"]
-                attrs = meta.get("attributes", {}) or {}
-                host  = attrs.get("hostname") or attrs.get("hostId") or meta.get("entityName","?")
-                mount = attrs.get("mountpoint") or attrs.get("mountPoint") or "?"
-                data  = ts.get("data", [])
-                if data:
-                    key = (host, mount) if category == "FILESYSTEM" else host
-                    out[key] = data[-1]["value"]
-    except Exception as e:
-        log(f"disk ts {metric}/{category}: {e}")
-    return out
-
-try:
-    by_id = {h["hostId"]: h["hostname"] for h in all_hosts.values()}
-
-    # 1) FILESYSTEM category (per-mount)
-    tried_pairs = [
-        ("total_bytes_on_filesystem", "bytes_used_on_filesystem"),
-        ("total_capacity",            "capacity_used"),
-        ("capacity",                  "capacity_used"),
-    ]
-    fs_total = {}; fs_used = {}
-    for t_metric, u_metric in tried_pairs:
-        fs_total = _disk_ts(t_metric, "FILESYSTEM")
-        fs_used  = _disk_ts(u_metric, "FILESYSTEM")
-        if fs_total and fs_used: break
-
-    per_host_total = {}; per_host_used = {}
-    for key, total in sorted(fs_total.items()):
-        used = fs_used.get(key)
-        if used is None or not total: continue
-        host, mount = key
-        if host in by_id: host = by_id[host]
-        pct = used/total*100
-        verdict = "PASS" if pct < 85 else ("WARN" if pct < 95 else "FAIL")
-        disk_rows.append({"host":host, "mount":mount,
-                          "used_gb": round(used/GB, 1),
-                          "total_gb": round(total/GB, 1),
-                          "pct": round(pct,1), "verdict":verdict})
-        per_host_total[host] = per_host_total.get(host,0) + total
-        per_host_used[host]  = per_host_used.get(host,0)  + used
-    for host in sorted(per_host_total):
-        t, u = per_host_total[host], per_host_used[host]
-        if not t: continue
-        pct = u/t*100
-        verdict = "PASS" if pct < 85 else ("WARN" if pct < 95 else "FAIL")
-        disk_rows.append({"host":host, "mount":"(total all mounts)",
-                          "used_gb":round(u/GB,1), "total_gb":round(t/GB,1),
-                          "pct":round(pct,1), "verdict":verdict})
-
-    # 2) Fallback: HOST-category aggregate metrics (across-disks)
-    if not disk_rows:
-        for t_metric, u_metric in (
-            ("total_disk_space_across_disks", "disk_space_used_across_disks"),
-            ("bytes_total_across_disks",      "bytes_used_across_disks"),
-            ("total_capacity_across_disks",   "capacity_used_across_disks"),
-        ):
-            tt = _disk_ts(t_metric, "HOST")
-            uu = _disk_ts(u_metric, "HOST")
-            if not tt or not uu: continue
-            for h, total in sorted(tt.items()):
-                used = uu.get(h)
-                if used is None or not total: continue
-                if h in by_id: h = by_id[h]
-                pct = used/total*100
-                verdict = "PASS" if pct < 85 else ("WARN" if pct < 95 else "FAIL")
-                disk_rows.append({"host":h, "mount":"(total all mounts)",
-                                  "used_gb":round(used/GB,1),
-                                  "total_gb":round(total/GB,1),
-                                  "pct":round(pct,1), "verdict":verdict})
-            if disk_rows: break
-
-    # 3) Last resort: HDFS cluster capacity (at least gives cluster-wide storage)
-    if not disk_rows:
-        try:
-            hdfs_cap   = _disk_ts("dfs_capacity", "SERVICE")
-            hdfs_used  = _disk_ts("dfs_capacity_used", "SERVICE")
-            for svc, total in hdfs_cap.items():
-                used = hdfs_used.get(svc)
-                if used is None or not total: continue
-                pct = used/total*100
-                verdict = "PASS" if pct < 85 else ("WARN" if pct < 95 else "FAIL")
-                disk_rows.append({"host":"(cluster HDFS)", "mount":"(total all mounts)",
-                                  "used_gb":round(used/GB,1),
-                                  "total_gb":round(total/GB,1),
-                                  "pct":round(pct,1), "verdict":verdict})
-        except Exception: pass
-except Exception as e:
-    log(f"disk probe: {e}")
 
 # ---------------------------------------------------------------------------
 # Phase E: Discover endpoints + kerberos status
@@ -495,6 +398,140 @@ if sample_host:
               "no Private Hosted Zone for this domain in the VPC; injected /etc/hosts on runner only")
 
 # ---------------------------------------------------------------------------
+# Phase H: Disk utilization — SSH `df -hT` to each cluster host, in parallel.
+# Cluster nodes typically have no SSM agent, so we run the actual df command.
+# Requires the user to provide a cluster SSH private key via SSH_KEY (b64) and
+# SSH_USER. If absent, every host gets a SKIP card explaining how to configure.
+# ---------------------------------------------------------------------------
+# Default `df -hT` columns are: Filesystem Type Size Used Avail Use% Mounted on
+# (same order/count we parse). We avoid --output=... because older coreutils
+# (RHEL 6 / pre-8.21) don't recognize it and fail with "Try 'df --help' ...".
+DF_CMD = "df -hT -x tmpfs -x devtmpfs -x squashfs -x overlay -x nsfs"
+SSH_TIMEOUT_S = 12
+DISK_PARALLEL = 8
+
+
+def _parse_df(output: str) -> list:
+    """Parse ``df -hT --output=source,fstype,size,used,avail,pcent,target``."""
+    rows = []
+    for line in output.splitlines():
+        line = line.rstrip()
+        if not line or line.lstrip().startswith("Filesystem"):
+            continue
+        parts = line.split(None, 6)
+        if len(parts) < 7:
+            continue
+        source, fstype, size, used, avail, pcent, target = parts
+        try:
+            pct = int(pcent.rstrip("%"))
+        except ValueError:
+            pct = None
+        rows.append({"filesystem": source, "fstype": fstype,
+                     "size": size, "used": used, "avail": avail,
+                     "pct": pct, "mount": target})
+    return rows
+
+
+def _df_verdict(rows):
+    pcts = [r["pct"] for r in rows if r.get("pct") is not None]
+    if not pcts:
+        return "SKIP"
+    peak = max(pcts)
+    if peak >= 95:
+        return "FAIL"
+    if peak >= 85:
+        return "WARN"
+    return "PASS"
+
+
+def _ssh_df(host_entry, key_path):
+    """Run df -hT on a single host via ssh. Returns the disks-list entry."""
+    hostname = host_entry["hostname"]
+    ip = host_entry.get("ipAddress") or hostname
+    base = {"host": hostname, "ip": ip, "df": "", "rows": [],
+            "verdict": "SKIP", "error": None}
+    cmd = [
+        "ssh",
+        "-i", key_path,
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "BatchMode=yes",
+        "-o", f"ConnectTimeout={SSH_TIMEOUT_S}",
+        "-o", "LogLevel=ERROR",
+        f"{SSH_USER}@{ip}",
+        DF_CMD,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=SSH_TIMEOUT_S + 10,
+        )
+    except subprocess.TimeoutExpired:
+        base["verdict"] = "FAIL"
+        base["error"] = f"ssh {SSH_USER}@{ip}: timeout after {SSH_TIMEOUT_S}s"
+        return base
+    except FileNotFoundError:
+        base["verdict"] = "FAIL"
+        base["error"] = "ssh client not installed on the runner"
+        return base
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip().splitlines()
+        base["verdict"] = "FAIL"
+        base["error"] = (
+            f"ssh {SSH_USER}@{ip} exit {proc.returncode}: "
+            f"{err[-1] if err else 'no stderr'}"
+        )
+        return base
+    rows = _parse_df(proc.stdout)
+    base["df"] = proc.stdout.rstrip()
+    base["rows"] = rows
+    base["verdict"] = _df_verdict(rows)
+    return base
+
+
+disk_rows = []
+if not all_hosts:
+    log("disk: no hosts known to CM; skipping df fan-out")
+elif not SSH_KEY_B64:
+    msg = ("no cluster SSH key configured — set SSH_KEY_FILE (and optionally "
+           "SSH_USER, default 'ec2-user') in your .smoke.env")
+    log(f"disk: {msg}")
+    for h in sorted(all_hosts.values(), key=lambda x: x["hostname"]):
+        disk_rows.append({
+            "host": h["hostname"], "ip": h.get("ipAddress"),
+            "df": "", "rows": [], "verdict": "SKIP", "error": msg,
+        })
+else:
+    key_path = None
+    try:
+        fd, key_path = tempfile.mkstemp(prefix="cluster_ssh_", suffix=".key")
+        os.close(fd)
+        os.chmod(key_path, stat.S_IRUSR | stat.S_IWUSR)
+        with open(key_path, "wb") as f:
+            f.write(base64.b64decode(SSH_KEY_B64))
+        log(f"disk: ssh-fanning df -hT to {len(all_hosts)} hosts as {SSH_USER}")
+        targets = sorted(all_hosts.values(), key=lambda x: x["hostname"])
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(DISK_PARALLEL, len(targets))
+        ) as pool:
+            futures = {pool.submit(_ssh_df, h, key_path): h for h in targets}
+            for fut in concurrent.futures.as_completed(futures):
+                disk_rows.append(fut.result())
+        disk_rows.sort(key=lambda r: r["host"])
+    except Exception as e:
+        log(f"disk: ssh fan-out failed: {e}")
+        for h in sorted(all_hosts.values(), key=lambda x: x["hostname"]):
+            disk_rows.append({
+                "host": h["hostname"], "ip": h.get("ipAddress"),
+                "df": "", "rows": [], "verdict": "FAIL",
+                "error": f"ssh fan-out setup failed: {e}",
+            })
+    finally:
+        if key_path and os.path.exists(key_path):
+            try: os.unlink(key_path)
+            except OSError: pass
+
+# ---------------------------------------------------------------------------
 # Emit
 # ---------------------------------------------------------------------------
 # Management URLs (CM + Knox)
@@ -520,11 +557,24 @@ out = {
     "base_cluster_services": svc_results,
     "data_services": ds_results,
     "hosts": hosts_out,
+    "host_inventory": [
+        {"hostname": h["hostname"], "ip": h.get("ipAddress"), "host_id": h["hostId"]}
+        for h in all_hosts.values()
+    ],
+    # df -hT collected via SSH from this runner to each cluster host.
     "disks": disk_rows,
     "cli_tests": cli_tests,
     "reachability": reachability,
     "endpoints": endpoints,
 }
-print("---PROBE-JSON-START---")
-print(json.dumps(out, default=str))
-print("---PROBE-JSON-END---")
+# SSM `GetCommandInvocation.StandardOutputContent` is truncated at ~24,000
+# chars. Probe payloads (especially with per-host df text) routinely exceed
+# that, so we gzip+base64 the JSON and wrap at 76 cols. This typically
+# compresses ~30-50× thanks to repetitive JSON structure, leaving plenty of
+# headroom for clusters of hundreds of hosts.
+_payload = json.dumps(out, default=str).encode("utf-8")
+_b64 = base64.b64encode(gzip.compress(_payload)).decode("ascii")
+print("---PROBE-JSON-GZ-START---")
+for _i in range(0, len(_b64), 76):
+    print(_b64[_i:_i + 76])
+print("---PROBE-JSON-GZ-END---")

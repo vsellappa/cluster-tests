@@ -1,0 +1,13 @@
+# Force LF endings for shell scripts and Python so the bash interpreter
+# inside our Linux containers (and on macOS) doesn't choke on CRLF when
+# someone clones on Windows with core.autocrlf=true.
+*.sh        text eol=lf
+*.bash      text eol=lf
+*.py        text eol=lf
+Dockerfile  text eol=lf
+*.dockerfile text eol=lf
+*.env       text eol=lf
+*.env.example text eol=lf
+
+# Default for other text — let git auto-detect.
+* text=auto

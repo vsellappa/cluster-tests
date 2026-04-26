@@ -16,6 +16,13 @@
 
 set -euo pipefail
 
+# Disable MSYS / Git Bash automatic POSIX→Windows path translation so our
+# `-v src:dest` mounts and `-e VAR=/path` env values aren't mangled into
+# `C:/Program Files/Git/...` when this script is run under Git Bash on
+# Windows. No-op on Linux/macOS and under WSL2.
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL='*'
+
 IMAGE_NAME_DEFAULT="cloudera-smoke-tests:latest"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONTAINER_DIR="${SCRIPT_DIR}/container"
@@ -50,6 +57,12 @@ AWS session (required; the container reuses your SSO cache):
   --region REGION          AWS region               (AWS_REGION)
   --profile NAME           AWS named profile        (AWS_PROFILE)
 
+Cluster SSH (optional; enables df -hT per-host disk diagnostics):
+  --ssh-key-file PATH      private key for cluster hosts (chmod 600)
+                                                    (SSH_KEY_FILE)
+  --ssh-user USER          ssh login user, default ec2-user
+                                                    (SSH_USER)
+
 Config / runtime:
   -c, --config FILE        source a KEY=VALUE config file
   --image NAME[:TAG]       container image (default: cloudera-smoke-tests:latest)
@@ -81,6 +94,7 @@ CM_PASS_FILE=""
 CM_PASS_STDIN=0
 OUTPUT_DIR=""
 HANDOFF_FILE="-"
+SSH_KEY_FILE_CLI=""
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -97,6 +111,8 @@ while [[ $# -gt 0 ]]; do
     --services)       SERVICES_TO_TEST="$2"; shift 2 ;;
     --formats)        OUTPUT_FORMATS="$2"; shift 2 ;;
     --output-dir)     OUTPUT_DIR="$2"; shift 2 ;;
+    --ssh-key-file)   SSH_KEY_FILE_CLI="$2"; shift 2 ;;
+    --ssh-user)       SSH_USER="$2"; shift 2 ;;
     -c|--config)      CONFIG_FILE="$2"; shift 2 ;;
     --image)          IMAGE_NAME="$2"; shift 2 ;;
     --runtime)        FORCED_RUNTIME="$2"; shift 2 ;;
@@ -138,7 +154,8 @@ if [[ -n "${CONFIG_FILE}" ]]; then
     fi
   fi
   KEYS=( AWS_REGION AWS_PROFILE CM_HOST CM_PORT CM_USER CM_PASS \
-         CLUSTER_NAME SERVICES_TO_TEST OUTPUT_FORMATS )
+         CLUSTER_NAME SERVICES_TO_TEST OUTPUT_FORMATS \
+         SSH_KEY_FILE SSH_USER )
   declare -A _PRE
   for k in "${KEYS[@]}"; do _PRE[$k]="${!k-}"; done
   set -a
@@ -235,6 +252,22 @@ need_secret CM_PASS
 need CLUSTER_NAME
 need SERVICES_TO_TEST "all"
 : "${OUTPUT_FORMATS:=nagios,prom,json,html}"
+: "${SSH_USER:=ec2-user}"
+
+# CLI flag wins over env / config for the SSH key path.
+if [[ -n "${SSH_KEY_FILE_CLI}" ]]; then SSH_KEY_FILE="${SSH_KEY_FILE_CLI}"; fi
+
+# Resolve to an absolute path and validate. The key is optional: if not set,
+# the per-host disk-utilization section will SKIP with a hint.
+SSH_KEY_ABS=""
+if [[ -n "${SSH_KEY_FILE:-}" ]]; then
+  [[ -r "${SSH_KEY_FILE}" ]] || die "SSH key not readable: ${SSH_KEY_FILE}"
+  SSH_KEY_ABS="$(readlink -f "${SSH_KEY_FILE}")"
+  perms=$(stat -c '%a' "${SSH_KEY_ABS}" 2>/dev/null || stat -f '%Lp' "${SSH_KEY_ABS}")
+  if [[ "${perms}" != "600" && "${perms}" != "400" ]]; then
+    log "WARNING: ${SSH_KEY_ABS} mode is ${perms} (expected 600/400)"
+  fi
+fi
 
 mkdir -p "${OUTPUT_DIR}" || die "cannot create ${OUTPUT_DIR}"
 
@@ -287,9 +320,20 @@ RUN_FLAGS=(
   -e "CLUSTER_NAME=${CLUSTER_NAME}"
   -e "SERVICES_TO_TEST=${SERVICES_TO_TEST}"
   -e "OUTPUT_FORMATS=${OUTPUT_FORMATS}"
-  -v "${HOME}/.aws:/home/smoke/.aws:ro"
+  -e "SSH_USER=${SSH_USER}"
+  # AWS config: mount under /app (owned by the app user, mode 755 so any UID
+  # can traverse) and pass the file paths *explicitly* via AWS_CONFIG_FILE /
+  # AWS_SHARED_CREDENTIALS_FILE — bypasses ~/.aws resolution that breaks on
+  # macOS Docker when the container runs as a UID with no /etc/passwd entry.
+  -v "${HOME}/.aws:/app/.aws:ro"
+  -e "AWS_CONFIG_FILE=/app/.aws/config"
+  -e "AWS_SHARED_CREDENTIALS_FILE=/app/.aws/credentials"
+  -e "HOME=/app"
   -v "${OUTPUT_DIR}:/output:rw"
 )
+if [[ -n "${SSH_KEY_ABS}" ]]; then
+  RUN_FLAGS+=( -v "${SSH_KEY_ABS}:/run/ssh_key:ro" )
+fi
 
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
@@ -308,6 +352,11 @@ log ">> Runtime: ${RUNTIME}"
 log ">> Image:   ${IMAGE_NAME}"
 log ">> Output:  ${OUTPUT_DIR}"
 log ">> Cluster: ${CLUSTER_NAME}   CM: ${CM_HOST}:${CM_PORT}"
+if [[ -n "${SSH_KEY_ABS}" ]]; then
+  log ">> SSH:     ${SSH_USER}@<host> using ${SSH_KEY_ABS} (df -hT diagnostics)"
+else
+  log ">> SSH:     no key configured — Disk Utilization will SKIP (set SSH_KEY_FILE in .smoke.env)"
+fi
 
 # Feed the handoff into the container's stdin so smoke.py reads it.
 set +e

@@ -14,6 +14,13 @@
 
 set -euo pipefail
 
+# Disable MSYS / Git Bash automatic POSIX→Windows path translation so our
+# `-v src:dest` mounts and `-e VAR=/path` env values aren't mangled into
+# `C:/Program Files/Git/...` when this script is run under Git Bash on
+# Windows. No-op on Linux/macOS and under WSL2.
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL='*'
+
 IMAGE_NAME_DEFAULT="ephemeral-ec2-launcher:latest"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONTAINER_DIR="${SCRIPT_DIR}/container"
@@ -183,7 +190,14 @@ RUN_FLAGS=(
   -e "SUBNET_ID=${SUBNET_ID}"
   -e "CM_HOST=${CM_HOST}"
   -e "INSTANCE_TYPE=${INSTANCE_TYPE}"
-  -v "${HOME}/.aws:/home/runner/.aws:ro"
+  # AWS config: mount under /app (owned by the app user, mode 755 so any UID
+  # can traverse) and pass the file paths *explicitly* via AWS_CONFIG_FILE /
+  # AWS_SHARED_CREDENTIALS_FILE — bypasses ~/.aws resolution that breaks on
+  # macOS Docker when the container runs as a UID with no /etc/passwd entry.
+  -v "${HOME}/.aws:/app/.aws:ro"
+  -e "AWS_CONFIG_FILE=/app/.aws/config"
+  -e "AWS_SHARED_CREDENTIALS_FILE=/app/.aws/credentials"
+  -e "HOME=/app"
 )
 
 HOST_UID="$(id -u)"
