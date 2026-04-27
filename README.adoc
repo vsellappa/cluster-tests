@@ -31,12 +31,63 @@ invocation from the repo root:
 
 [source,bash]
 ----
+# 1. provision an ephemeral EC2 runner inside the cluster's VPC
 ./launcher/run.sh -c ./launcher/.launcher.env > /tmp/handoff.json
+
+# 2. probe Cloudera Manager via SSM, write reports, tear the runner down
 ./smoke-tests/run.sh -c ./smoke-tests/.smoke.env --handoff /tmp/handoff.json
+----
+
+Or piped, if you prefer not to materialize the handoff:
+
+[source,bash]
+----
+./launcher/run.sh -c ./launcher/.launcher.env \
+  | ./smoke-tests/run.sh -c ./smoke-tests/.smoke.env
 ----
 
 See the per-container READMEs for build flags, config precedence, secret
 handling, and output details.
+
+== Lifecycle and re-run semantics
+
+The launcher and smoke-tests are paired by design — the handoff JSON is the
+hand-off between them, and `smoke-tests/run.sh` always tears the runner down
+when it finishes (success *or* failure).
+
+* `launcher/run.sh` is **not** idempotent. Each invocation provisions a new
+  EC2 instance + IAM role/profile + ephemeral SG. There is no local "state
+  file"; if you run it twice you get two runners and pay for both until
+  `smoke-tests/run.sh` (or `aws ec2 terminate-instances`) cleans them up.
+* `smoke-tests/run.sh` requires a handoff. Re-running it standalone after a
+  prior smoke-test pass will fail because the runner referenced by the old
+  handoff has already been torn down — you need a fresh `launcher/run.sh`.
+* If a launcher run fails partway through, it rolls back its own partial
+  resources before exiting non-zero, so there is nothing for you to clean up.
+
+== Cluster SSH key (optional)
+
+To populate the per-host *Disk Utilization* section of the report, the
+ephemeral runner needs to SSH into each cluster host and run `df -hT`. Point
+`SSH_KEY_FILE` at the *existing* keypair you already use to log into your
+cluster nodes:
+
+[source,bash]
+----
+# in ./smoke-tests/.smoke.env
+SSH_KEY_FILE=/home/you/dev/CLDR/keys/AWS/your-cluster-keypair.pem
+SSH_USER=ec2-user
+----
+
+Notes:
+
+* The launcher does **not** generate or manage this key. It must already exist
+  and be valid for SSH into the Cloudera hosts in the same VPC.
+* The file must be `chmod 600` (or 400). `run.sh` mounts it read-only into
+  the smoke-tests container; `smoke.py` forwards the bytes to the ephemeral
+  runner via SSM and SSH'es to each host's private IP.
+* Without it, the report still renders — the *Disk Utilization* section is
+  just marked `SKIP` with a hint to set `SSH_KEY_FILE`.
 
 == Layout
 

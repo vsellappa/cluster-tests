@@ -57,7 +57,7 @@ SSH_KEY_MOUNT = Path("/run/ssh_key")
 
 def log(msg: str) -> None:
     """Write a timestamped log line to stderr."""
-    ts = dt.datetime.utcnow().strftime("%H:%M:%S")
+    ts = dt.datetime.now(dt.UTC).strftime("%H:%M:%S")
     print(f"[{ts}] {msg}", file=sys.stderr, flush=True)
 
 
@@ -150,7 +150,7 @@ class SmokeDriver:
         self.handoff = handoff
         self.env_name = handoff.get("env_name", "unknown")
         self.ts = handoff.get(
-            "ts", dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+            "ts", dt.datetime.now(dt.UTC).strftime("%Y%m%d-%H%M%S")
         )
         self.region = handoff["aws"]["region"]
         self.account = handoff["aws"]["account"]

@@ -172,7 +172,7 @@ def prometheus(r: dict) -> str:
 def html_report(r: dict) -> str:
     run = r.get("run", {})
     c = _verdict_counts(r)
-    now = dt.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     def badge(v):
         col = {"PASS":"#16a34a","WARN":"#ca8a04","FAIL":"#dc2626","SKIP":"#6b7280","INFO":"#2563eb"}.get(v,"#475569")
         return f'<span style="background:{col};color:#fff;padding:2px 8px;border-radius:4px;font-size:12px;font-weight:600">{_h.escape(v)}</span>'

@@ -18,11 +18,14 @@ back its own partial resources and exits non-zero.
 
 == Build
 
+Run from the repo root (paths are written that way throughout this README so
+each snippet is copy-pasteable):
+
 [source,bash]
 ----
-./run.sh --build                  # autodetects podman/docker
+./launcher/run.sh --build         # autodetects podman/docker
 # or:
-podman build -t ephemeral-ec2-launcher:latest container/
+podman build -t ephemeral-ec2-launcher:latest launcher/container/
 ----
 
 == Run
@@ -49,7 +52,7 @@ your terminal.
 
 [source,bash]
 ----
-./run.sh -c ./.launcher.env --build > /tmp/handoff.json
+./launcher/run.sh -c ./launcher/.launcher.env --build > /tmp/handoff.json
 
 # Watch the terminal: build + launch logs stream on stderr;
 # /tmp/handoff.json ends up with just the JSON object.
@@ -60,17 +63,17 @@ Separate the build from the run (cleanest for repeated invocations):
 
 [source,bash]
 ----
-./run.sh -c ./.launcher.env --build -q 2>/dev/null || true   # just build
-./run.sh -c ./.launcher.env > /tmp/handoff.json              # run, capture JSON
+./launcher/run.sh -c ./launcher/.launcher.env --build -q 2>/dev/null || true   # just build
+./launcher/run.sh -c ./launcher/.launcher.env > /tmp/handoff.json              # run, capture JSON
 ----
 
 Minimal / interactive:
 
 [source,bash]
 ----
-./run.sh > /tmp/handoff.json      # prompts for anything unset
-./run.sh -q                       # no prompts; fail instead
-./run.sh -c ./.launcher.env       # source a config file
+./launcher/run.sh > /tmp/handoff.json      # prompts for anything unset
+./launcher/run.sh -q                       # no prompts; fail instead
+./launcher/run.sh -c ./launcher/.launcher.env   # source a config file
 ----
 
 === Verify the handoff
@@ -120,7 +123,7 @@ Logs go to stderr; stdout is JSON-only so you can pipe it directly downstream:
 
 [source,bash]
 ----
-./run.sh | ./path/to/smoke-tests/run.sh
+./launcher/run.sh | ./smoke-tests/run.sh
 ----
 
 == Composition

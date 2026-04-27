@@ -52,7 +52,7 @@ IAM_PROPAGATION_TIMEOUT_S = 120
 
 def log(msg: str) -> None:
     """Write a timestamped log line to stderr."""
-    ts = dt.datetime.utcnow().strftime("%H:%M:%S")
+    ts = dt.datetime.now(dt.UTC).strftime("%H:%M:%S")
     print(f"[{ts}] {msg}", file=sys.stderr, flush=True)
 
 
@@ -82,7 +82,7 @@ class Launcher:
             "INSTANCE_TYPE", INSTANCE_TYPE_DEFAULT
         )
 
-        self.ts = dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+        self.ts = dt.datetime.now(dt.UTC).strftime("%Y%m%d-%H%M%S")
         self.name_prefix = f"smoke-runner-{self.env_name}-{self.ts}"
         self.tags = [
             {"Key": "ManagedBy", "Value": "smoke-runner"},

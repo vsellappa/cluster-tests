@@ -91,6 +91,35 @@ check that you actually piped a handoff in. `./run.sh` with no stdin and no
 that is removed on exit. `entrypoint.sh` also accepts `/run/cm_pass` as a
 read-only mount.
 
+== Cluster SSH key (optional)
+
+`SSH_KEY_FILE` points at the **pre-existing** SSH keypair you already use to
+log into your Cloudera hosts. The launcher does *not* generate it. When set,
+the *Disk Utilization* section of the report runs `df -hT` on each host:
+
+[source,bash]
+----
+# .smoke.env
+SSH_KEY_FILE=/home/you/dev/CLDR/keys/AWS/your-cluster-keypair.pem
+SSH_USER=ec2-user                 # default: ec2-user
+
+# or on the CLI:
+./smoke-tests/run.sh --ssh-key-file ~/.ssh/cluster.pem --ssh-user ec2-user ...
+----
+
+Mechanics:
+
+* `run.sh` requires the file to be `chmod 600`/`400` and mounts it read-only
+  into the container.
+* `smoke.py` forwards the key bytes (base64) to the ephemeral runner via SSM
+  and SSHes from the runner to each cluster host's *private* IP.
+* If `SSH_KEY_FILE` is unset, the report still renders — *Disk Utilization*
+  is marked `SKIP` with a hint and the run logs:
++
+----
+>> SSH:     no key configured — Disk Utilization will SKIP (set SSH_KEY_FILE in .smoke.env)
+----
+
 == Outputs (written to `./output/` by default)
 
 [cols="1,3"]
